@@ -113,7 +113,14 @@ new_entrant = (growth_decile >= 8) AND (fills_2021 <= 50) AND (fills_2022 >= 20)
 
 ```
 hcp-targeting-diabetes-analytics/
-├── app.py                              # Main Streamlit application (~3,400 lines)
+├── app.py                              # Streamlit UI (role views, tabs, filters)
+├── constants.py                        # Geography, colours, cadences, market data
+├── analytics.py                        # Scoring, simulation & derived-analytics logic
+├── charts.py                           # Plotly figure builders
+├── db.py                               # SQLAlchemy engine + cached data loaders
+├── styles.py                           # Global CSS
+├── tests/
+│   └── test_analytics.py               # Analytics unit + vectorisation-parity tests
 ├── requirements.txt                    # Python dependencies
 ├── .streamlit/
 │   └── secrets.toml.example           # DB credentials template (real secrets not committed)
@@ -127,6 +134,19 @@ hcp-targeting-diabetes-analytics/
 ├── HCP_Targeting_Case_Study.pdf        # Week 12: full project case study
 └── platform_scope_and_crm_notes.txt   # Project notes and CRM integration design
 ```
+
+---
+
+## Running Tests
+
+```bash
+pip install pytest
+python -m pytest tests/ -q
+```
+
+The suite includes parity tests proving the vectorised analytics path
+(`derive_analytics_columns`) is byte-identical to the row-wise reference
+implementations it replaced.
 
 ---
 
