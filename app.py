@@ -10,6 +10,7 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import numpy as np
+from functools import lru_cache
 from datetime import datetime, timedelta
 from sqlalchemy import create_engine, text
 from sklearn.ensemble import GradientBoostingRegressor
@@ -99,15 +100,19 @@ def cadence_label(row):
     return {21:"Every 3 weeks",28:"Every 4 weeks",
             42:"Every 6 weeks",84:"Every 12 weeks",180:"Every 6 months"}.get(d, f"Every {d} days")
 
-def sim_last_call(npi):
-    """Deterministic seeded last-call date per NPI (3–90 days ago)."""
+@lru_cache(maxsize=None)
+def _last_call_days_ago(npi):
+    """Deterministic seeded days-since-last-call per NPI (3–90). Cached: the
+    seeded RandomState is built once per NPI instead of on every call."""
     try:
         seed = int(str(int(npi or 0))[-6:]) % (2**31)
     except Exception:
         seed = 42
-    rng = np.random.RandomState(seed)
-    days_ago = int(rng.randint(3, 91))
-    return datetime.now() - timedelta(days=days_ago)
+    return int(np.random.RandomState(seed).randint(3, 91))
+
+def sim_last_call(npi):
+    """Deterministic seeded last-call date per NPI (3–90 days ago)."""
+    return datetime.now() - timedelta(days=_last_call_days_ago(npi))
 
 def call_due_status(row):
     """Returns (status_label, detail, color, bg_color)."""
@@ -277,11 +282,15 @@ def train_ml_targeting_model(df_signature, _df):
     return ml_scores, importances, r2
 
 
+@lru_cache(maxsize=None)
+def _prior_growth(npi):
+    """Deterministic seeded simulated 2020→2021 growth per NPI. Cached."""
+    seed = int(str(int(npi or 0))[-6:]) % (2**31)
+    return float(np.random.RandomState(seed).normal(0.03, 0.12))
+
 def momentum_score(row):
     """Estimate Rx acceleration vs prior year (positive = accelerating)."""
-    seed = int(str(int(row.get("npi", 0) or 0))[-6:]) % (2**31)
-    rng  = np.random.RandomState(seed)
-    prior_growth = float(rng.normal(0.03, 0.12))   # simulated 2020→2021 growth
+    prior_growth = _prior_growth(int(row.get("npi", 0) or 0))
     curr_growth  = float(row.get("yoy_growth_pct", 0) or 0) / 100
     return round(curr_growth - prior_growth, 4)
 
@@ -337,6 +346,99 @@ def hcp_roi(row, calls=3):
     uplift = fills * pct * REV_PER_FILL
     cost   = calls * CALL_COST_USD
     return round(uplift), round(cost), round(uplift - cost), round(uplift / max(cost, 1), 1)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def compute_seeded_sim_columns(df_signature, _npis):
+    """Per-NPI deterministic simulated values (last-call days-ago, prior-year
+    growth), computed once per data load. Seeding a RandomState per NPI is by
+    far the most expensive step in the derived analytics, so it is cached here
+    (and warms the lru_caches every scattered sim_last_call caller hits)."""
+    npis = _npis.fillna(0).astype("int64")
+    days  = np.fromiter((_last_call_days_ago(n) for n in npis),
+                        dtype=np.int64, count=len(npis))
+    prior = np.fromiter((_prior_growth(n) for n in npis),
+                        dtype=float, count=len(npis))
+    return days, prior
+
+
+def derive_analytics_columns(fdf, calls=3):
+    """Vectorised equivalent of the per-row momentum/churn/drug/roi apply block.
+
+    Produces the same eight columns the row-wise apply() calls did, but in
+    a handful of NumPy ops instead of one Python call per row × four passes.
+    Requires the precomputed _sim_days_ago / _sim_prior_growth columns from
+    compute_seeded_sim_columns. Over a national (~227K-row) view this block
+    was the dominant per-rerun cost.
+    """
+    # NaN yoy/fills propagate (matching `float(nan or 0)` → nan in the row fns);
+    # deciles map 0/NaN → 5 (matching `int(x or 5)`).
+    yoy = pd.to_numeric(fdf["yoy_growth_pct"], errors="coerce").to_numpy(dtype=float)
+    gd  = pd.to_numeric(fdf["growth_decile"], errors="coerce").fillna(5).replace(0, 5).astype(int).to_numpy()
+    vd  = pd.to_numeric(fdf["volume_decile"], errors="coerce").fillna(5).replace(0, 5).astype(int).to_numpy()
+    fills = pd.to_numeric(fdf["fills_2022"], errors="coerce").to_numpy(dtype=float)
+    kol = (pd.to_numeric(fdf["opinion_leader_payments"], errors="coerce").fillna(0) > 0).to_numpy()
+    seg = fdf["segment"].astype(str)
+    sp  = fdf["specialty"].fillna("").astype(str).str.lower()
+
+    # ── momentum ── curr_growth − simulated prior_growth (deterministic per NPI)
+    prior = fdf["_sim_prior_growth"].to_numpy(dtype=float)
+    momentum = np.round(yoy / 100.0 - prior, 4)
+
+    # ── churn risk ── same additive rule as churn_risk(), clipped to [0, 1]
+    # −1 matches churn_risk(): its outer datetime.now() runs before the one
+    # inside sim_last_call, so the timedelta truncates to days_ago − 1
+    days_idle = fdf["_sim_days_ago"].to_numpy() - 1
+    risk = (
+        np.where(yoy < 0, 0.35, np.where(yoy < 5, 0.15, 0.0))
+        + np.where(gd <= 5, 0.25, 0.0) + np.where(gd <= 3, 0.15, 0.0)
+        + np.where(days_idle > 60, 0.20, 0.0) + np.where(days_idle > 90, 0.10, 0.0)
+        + np.where(kol, -0.20, 0.0) + np.where(vd >= 9, -0.10, 0.0)
+    )
+    churn = np.clip(np.round(risk, 2), 0.0, 1.0)
+
+    # ── drug profile ── priority-ordered branches identical to drug_profile()
+    is_cardio = sp.str.contains("cardio", regex=False).to_numpy()
+    is_endo   = sp.str.contains("endo",   regex=False).to_numpy()
+    is_nephro = sp.str.contains("nephro", regex=False).to_numpy()
+    conds = [
+        is_cardio, is_endo, is_nephro,
+        (vd >= 8) & (gd >= 8), vd >= 8, gd >= 8, vd >= 5,
+    ]
+    primary_choices = [
+        np.full(len(fdf), "SGLT-2 Inhibitors", dtype=object),
+        np.where(vd >= 7, "GLP-1 Agonists", "DPP-4 Inhibitors").astype(object),
+        np.full(len(fdf), "SGLT-2 Inhibitors", dtype=object),
+        np.full(len(fdf), "GLP-1 Agonists", dtype=object),
+        np.full(len(fdf), "SGLT-2 Inhibitors", dtype=object),
+        np.full(len(fdf), "DPP-4 Inhibitors", dtype=object),
+        np.full(len(fdf), "Biguanides", dtype=object),
+    ]
+    upgrade_choices = [
+        np.where(gd < 7, "GLP-1 Agonists", None).astype(object),
+        np.where(vd >= 7, None, "GLP-1 Agonists").astype(object),
+        np.where(gd >= 6, "GLP-1 Agonists", None).astype(object),
+        np.full(len(fdf), None, dtype=object),
+        np.where(gd >= 5, "GLP-1 Agonists", None).astype(object),
+        np.full(len(fdf), "GLP-1 Agonists", dtype=object),
+        np.full(len(fdf), "DPP-4 Inhibitors", dtype=object),
+    ]
+    drug_primary = np.select(conds, primary_choices, default="Biguanides")
+    drug_upgrade = np.select(conds, upgrade_choices, default=None)
+
+    # ── ROI ── segment-based uplift vs fixed call cost
+    pct = seg.map({"Growth": 0.40, "Maintenance": 0.20}).fillna(0.10).to_numpy()
+    uplift = fills * pct * REV_PER_FILL
+    cost   = calls * CALL_COST_USD
+    # Python round() here, not np.round — hcp_roi() rounds the ratio with
+    # decimal-correct half-even (np.round differs on values like 18.85)
+    roi_ratio = np.array([round(x, 1) for x in (uplift / max(cost, 1)).tolist()])
+    return {
+        "_momentum": momentum, "_churn_risk": churn,
+        "_drug_primary": drug_primary, "_drug_upgrade": drug_upgrade,
+        "_roi_uplift": np.round(uplift), "_roi_cost": np.full(len(fdf), round(cost)),
+        "_roi_net": np.round(uplift - cost), "_roi_ratio": roi_ratio,
+    }
 
 
 def build_network_fig(net_df, label=""):
@@ -662,6 +764,8 @@ with st.spinner("Training ML scoring model…"):
     _df_sig = (len(df), int(df['npi'].iloc[0]) if len(df) else 0)
     _ml_scores, ml_importances, ml_r2 = train_ml_targeting_model(_df_sig, df)
     df['ml_targeting_score'] = _ml_scores
+    df['_sim_days_ago'], df['_sim_prior_growth'] = \
+        compute_seeded_sim_columns(_df_sig, df['npi'])
 
 # ── ROLE PICKER (shown on first visit before dashboard) ───────────────────────
 if st.session_state.persona_role is None:
@@ -936,14 +1040,8 @@ filt = filt.sort_values("targeting_score", ascending=False).reset_index(drop=Tru
 
 # ── DERIVED ANALYTICS COLUMNS ──────────────────────────────────────────────────
 if len(filt) > 0:
-    filt["_momentum"]   = filt.apply(momentum_score, axis=1)
-    filt["_churn_risk"] = filt.apply(churn_risk,     axis=1)
-    drug_cols = filt.apply(lambda r: pd.Series(drug_profile(r),
-                           index=["_drug_primary","_drug_upgrade"]), axis=1)
-    filt = pd.concat([filt, drug_cols], axis=1)
-    roi_cols = filt.apply(lambda r: pd.Series(hcp_roi(r),
-                          index=["_roi_uplift","_roi_cost","_roi_net","_roi_ratio"]), axis=1)
-    filt = pd.concat([filt, roi_cols], axis=1)
+    for _col, _vals in derive_analytics_columns(filt).items():
+        filt[_col] = _vals
 
 # ── HERO ───────────────────────────────────────────────────────────────────────
 terr_state = state_full(st_val) if st_val else ("·".join(sel_regions) if sel_regions else "National")
