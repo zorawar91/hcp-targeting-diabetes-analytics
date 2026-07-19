@@ -106,26 +106,30 @@ APP_CSS = """
     fill: #EBEBF5 !important;
   }
 
-  /* ── KPI metric cards ── */
-  div[data-testid="metric-container"] {
+  /* ── KPI metric cards ──
+     "stMetric" is the current test id; "metric-container" kept for old builds */
+  div[data-testid="stMetric"], div[data-testid="metric-container"] {
     background: #FFFFFF; border-radius: 14px; padding: 1.1rem 1.3rem;
     box-shadow: 0 1px 3px rgba(0,0,0,0.05), 0 1px 2px rgba(0,0,0,0.03);
     border: 1px solid rgba(0,0,0,0.04);
     transition: box-shadow 0.2s ease, transform 0.2s ease;
     cursor: default;
   }
-  div[data-testid="metric-container"]:hover {
+  div[data-testid="stMetric"]:hover, div[data-testid="metric-container"]:hover {
     box-shadow: 0 6px 20px rgba(0,0,0,0.09), 0 2px 6px rgba(0,0,0,0.04) !important;
     transform: translateY(-2px) !important;
   }
-  div[data-testid="metric-container"] label {
-    color: #9CA3AF !important; font-size: 0.68rem !important;
+  div[data-testid="stMetric"] label, div[data-testid="metric-container"] label,
+  div[data-testid="stMetric"] [data-testid="stMetricLabel"] p {
+    color: #6B7280 !important; font-size: 0.68rem !important;
     font-weight: 600 !important; text-transform: uppercase !important; letter-spacing: 0.07em !important;
   }
+  div[data-testid="stMetric"] div[data-testid="stMetricValue"],
   div[data-testid="metric-container"] div[data-testid="stMetricValue"] {
     font-size: 1.75rem !important; font-weight: 700 !important;
     color: #111827 !important; letter-spacing: -0.025em !important;
   }
+  div[data-testid="stMetric"] [data-testid="stMetricDelta"],
   div[data-testid="metric-container"] [data-testid="stMetricDelta"] {
     font-size: 0.72rem !important;
   }

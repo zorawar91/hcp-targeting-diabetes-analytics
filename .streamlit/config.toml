@@ -1,0 +1,9 @@
+# The app's cards, tables and hero sections are designed light-only, so pin
+# the base theme — otherwise viewers with OS dark mode get theme-colored
+# (white) widget text on the app's hard-coded light backgrounds.
+[theme]
+base = "light"
+primaryColor = "#003DA5"
+backgroundColor = "#F5F6FA"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#111827"

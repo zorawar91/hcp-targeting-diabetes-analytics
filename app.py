@@ -403,7 +403,7 @@ st.html("""
       ⚫ Deprioritise — below D8 on both
     </span>
   </div>
-  <div style="font-size:0.62rem;color:#AEAEB2;white-space:nowrap">
+  <div style="font-size:0.62rem;color:#6E6E73;white-space:nowrap">
     📅 Data: CMS Medicare Part D 2021–2022 · Open Payments 2022 · NPPES NPI Registry
   </div>
 </div>
