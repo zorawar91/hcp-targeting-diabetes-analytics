@@ -288,21 +288,26 @@ def derive_analytics_columns(fdf, calls=3):
     seg = fdf["segment"].astype(str)
     sp  = fdf["specialty"].fillna("").astype(str).str.lower()
 
-    # ── momentum ── curr_growth − simulated prior_growth (deterministic per NPI)
-    prior = fdf["_sim_prior_growth"].to_numpy(dtype=float)
-    momentum = np.round(yoy / 100.0 - prior, 4)
-
-    # ── churn risk ── same additive rule as churn_risk(), clipped to [0, 1]
-    # −1 matches churn_risk(): its outer datetime.now() runs before the one
-    # inside sim_last_call, so the timedelta truncates to days_ago − 1
-    days_idle = fdf["_sim_days_ago"].to_numpy() - 1
-    risk = (
-        np.where(yoy < 0, 0.35, np.where(yoy < 5, 0.15, 0.0))
-        + np.where(gd <= 5, 0.25, 0.0) + np.where(gd <= 3, 0.15, 0.0)
-        + np.where(days_idle > 60, 0.20, 0.0) + np.where(days_idle > 90, 0.10, 0.0)
-        + np.where(kol, -0.20, 0.0) + np.where(vd >= 9, -0.10, 0.0)
-    )
-    churn = np.clip(np.round(risk, 2), 0.0, 1.0)
+    # ── momentum / churn ── computed in SQL when the DB has the backfilled
+    # simulation columns (db.py); recomputed here otherwise, same rule.
+    if "_momentum" in fdf.columns and "_churn_risk" in fdf.columns:
+        momentum = fdf["_momentum"].to_numpy(dtype=float)
+        churn    = fdf["_churn_risk"].to_numpy(dtype=float)
+    else:
+        # momentum: curr_growth − simulated prior_growth (deterministic per NPI)
+        prior = fdf["_sim_prior_growth"].to_numpy(dtype=float)
+        momentum = np.round(yoy / 100.0 - prior, 4)
+        # churn: same additive rule as churn_risk(), clipped to [0, 1].
+        # −1 matches churn_risk(): its outer datetime.now() runs before the one
+        # inside sim_last_call, so the timedelta truncates to days_ago − 1
+        days_idle = fdf["_sim_days_ago"].to_numpy() - 1
+        risk = (
+            np.where(yoy < 0, 0.35, np.where(yoy < 5, 0.15, 0.0))
+            + np.where(gd <= 5, 0.25, 0.0) + np.where(gd <= 3, 0.15, 0.0)
+            + np.where(days_idle > 60, 0.20, 0.0) + np.where(days_idle > 90, 0.10, 0.0)
+            + np.where(kol, -0.20, 0.0) + np.where(vd >= 9, -0.10, 0.0)
+        )
+        churn = np.clip(np.round(risk, 2), 0.0, 1.0)
 
     # ── drug profile ── priority-ordered branches identical to drug_profile()
     is_cardio = sp.str.contains("cardio", regex=False).to_numpy()

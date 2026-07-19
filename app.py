@@ -43,8 +43,10 @@ with st.spinner("Training ML scoring model…"):
     _df_sig = (len(df), int(df['npi'].iloc[0]) if len(df) else 0)
     _ml_scores, ml_importances, ml_r2 = train_ml_targeting_model(_df_sig, df)
     df['ml_targeting_score'] = _ml_scores
-    df['_sim_days_ago'], df['_sim_prior_growth'] = \
-        compute_seeded_sim_columns(_df_sig, df['npi'])
+    if '_sim_days_ago' not in df.columns:
+        # DB without the sql/05_sim_columns.sql backfill — compute in Python
+        df['_sim_days_ago'], df['_sim_prior_growth'] = \
+            compute_seeded_sim_columns(_df_sig, df['npi'])
 
 # ── ROLE PICKER (shown on first visit before dashboard) ───────────────────────
 if st.session_state.persona_role is None:

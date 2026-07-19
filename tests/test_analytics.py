@@ -121,3 +121,54 @@ def test_state_full():
     assert state_full("tx") == "Texas"
     assert state_full("TX") == "Texas"
     assert state_full("ZZ") == "ZZ"
+
+
+def sql_mirror_momentum_churn(df):
+    """Pandas mirror of the SQL expressions in db.py (_SIM_COLS).
+
+    Guards the Python→SQL translation: decimal.Decimal arithmetic stands in
+    for Postgres numeric, NULL semantics for NaN yoy, NULLIF/COALESCE for the
+    decile 0→5 mapping.
+    """
+    from decimal import Decimal, ROUND_HALF_UP
+
+    yoy = pd.to_numeric(df["yoy_growth_pct"], errors="coerce")
+    gd = pd.to_numeric(df["growth_decile"], errors="coerce").fillna(5).replace(0, 5)
+    vd = pd.to_numeric(df["volume_decile"], errors="coerce").fillna(5).replace(0, 5)
+    kol = pd.to_numeric(df["opinion_leader_payments"], errors="coerce").fillna(0) > 0
+    days = df["_sim_days_ago"]
+    prior = df["_sim_prior_growth"]
+
+    momentum = [
+        float(Decimal(repr(y / 100.0 - p)).quantize(Decimal("0.0001"), ROUND_HALF_UP))
+        if pd.notna(y) else np.nan
+        for y, p in zip(yoy, prior)
+    ]
+    churn = []
+    for y, g, v, k, d in zip(yoy, gd, vd, kol, days):
+        r = Decimal(0)
+        if pd.notna(y):                # SQL: NULL comparison never matches
+            if y < 0:   r += Decimal("0.35")
+            elif y < 5: r += Decimal("0.15")
+        if g <= 5:      r += Decimal("0.25")
+        if g <= 3:      r += Decimal("0.15")
+        if d - 1 > 60:  r += Decimal("0.20")
+        if d - 1 > 90:  r += Decimal("0.10")
+        if k:           r += Decimal("-0.20")
+        if v >= 9:      r += Decimal("-0.10")
+        churn.append(float(min(max(r, Decimal(0)), Decimal(1))))
+    return np.array(momentum), np.array(churn)
+
+
+def test_sql_translation_matches_python_rule(df, derived):
+    sql_m, sql_c = sql_mirror_momentum_churn(df)
+    assert np.allclose(sql_m, derived["_momentum"], equal_nan=True, atol=5e-5)
+    assert np.allclose(sql_c, derived["_churn_risk"])
+
+
+def test_db_provided_columns_pass_through(df):
+    with_db = df.copy()
+    with_db["_momentum"], with_db["_churn_risk"] = sql_mirror_momentum_churn(df)
+    out = derive_analytics_columns(with_db)
+    assert np.allclose(out["_momentum"], with_db["_momentum"], equal_nan=True)
+    assert np.allclose(out["_churn_risk"], with_db["_churn_risk"])
